@@ -1140,10 +1140,15 @@ def get_device_type_test_bases():
                 test_bases.append(CUDATestBase)
         else:
             test_bases.append(CPUTestBase)
+            if torch.xpu.is_available():
+                test_bases.append(XPUTestBase)
     else:
         test_bases.append(CPUTestBase)
         if torch.cuda.is_available():
             test_bases.append(CUDATestBase)
+
+        if torch.xpu.is_available():
+            test_bases.append(XPUTestBase)
 
         if _is_privateuse1_backend_available():
             test_bases.append(PrivateUse1TestBase)
@@ -1248,10 +1253,16 @@ def get_desired_device_type_test_bases(
     test_bases = device_type_test_bases.copy()
     if allow_mps and TEST_MPS and MPSTestBase not in test_bases:
         test_bases.append(MPSTestBase)
+    elif not allow_mps and MPSTestBase in test_bases:
+        test_bases.remove(MPSTestBase)
     if allow_xpu and TEST_XPU and XPUTestBase not in test_bases:
         test_bases.append(XPUTestBase)
+    elif not allow_xpu and XPUTestBase in test_bases:
+        test_bases.remove(XPUTestBase)
     if TEST_HPU and HPUTestBase not in test_bases:
         test_bases.append(HPUTestBase)
+    elif not TEST_HPU and HPUTestBase in test_bases:
+        test_bases.remove(HPUTestBase)
     # Filter out the device types based on user inputs
     desired_device_type_test_bases = filter_desired_device_types(
         test_bases, except_for, only_for
@@ -2577,21 +2588,30 @@ def onlyPRIVATEUSE1(fn):
 
 def onlyAccelerator(fn):
     """Skip test if not running on an accelerator device (i.e., skip on CPU and meta)."""
-
-    @wraps(fn)
-    def only_fn(self, *args, **kwargs):
-        if self.device_type in ("cpu", "meta"):
-            reason = "onlyAccelerator: doesn't run on CPU or meta devices"
-            raise unittest.SkipTest(reason)
-        return fn(self, *args, **kwargs)
-
+    only_fn = onlyOn(self.device_type, fn)
     add_skip_condition(
         only_fn,
         _skips_on_device_type(lambda device_type: device_type in ("cpu", "meta")),
         "onlyAccelerator: doesn't run on CPU or meta devices",
     )
-    only_fn._preserves_device_arguments = only_fn
-    return only_fn
+
+    @wraps(only_fn)
+    def only_acc(slf, *args, **kwargs):
+        if slf.device_type in ("cpu", "meta"):
+            reason = "onlyAccelerator: doesn't run on CPU or meta devices"
+            if getattr(slf, "bypass_device_restrictions", False):
+                return only_fn(slf, *args, **kwargs)
+            if IS_SANDCASTLE or IS_FBCODE:
+                print(
+                    f"Skipping {only_fn.__name__} on sandcastle for following reason: {reason}",
+                    file=sys.stderr,
+                )
+                return
+            raise unittest.SkipTest(reason)
+        return only_fn(slf, *args, **kwargs)
+
+    only_acc._preserves_device_arguments = only_fn
+    return only_acc
 
 
 def onlyCUDAAndPRIVATEUSE1(fn):
