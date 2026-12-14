@@ -401,7 +401,7 @@ static PyObject* THPStream_exit(PyObject* _self, PyObject* unused) {
       static_cast<c10::DeviceType>(prev_stream->device_type)));
   // Reset the current device to the previous device if they differ.
   if (static_cast<c10::DeviceIndex>(self->device_index) != prev_device_index) {
-    at::accelerator::setDeviceIndex(prev_device_index);
+    at::accelerator::maybeExchangeDevice(prev_device_index);
   }
   TORCH_CHECK_PYTHON(
       PyList_SetSlice(self->context, stack_size - 1, stack_size, nullptr) >= 0);
