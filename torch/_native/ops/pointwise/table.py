@@ -37,7 +37,6 @@ class PointwiseDef(NamedTuple):
     mode_kwarg: str | None = None
     mode_fns: dict[Mode, Functor] | None = None
     mode_promotion: dict[Mode, PromotionKind] | None = None
-    mode_int_only: tuple[Mode, ...] = ()
     # Allowed CPU scalar input indices; None permits any single input.
     cpu_scalar_inputs: tuple[int, ...] | None = None
     # Native out kernels requiring the computed result dtype.
@@ -495,7 +494,6 @@ POINTWISE_DEF_TABLE: tuple[PointwiseDef, ...] = (
         },
         mode_promotion={None: _INT2FLOAT, "floor": _DEFAULT, "trunc": _DEFAULT},
         int_dtypes=_INT_DTYPES,
-        mode_int_only=("floor", "trunc"),
     ),
     # Omitted clamp bounds use the matching infinity or integer limit.
     PointwiseDef(

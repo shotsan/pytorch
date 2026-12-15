@@ -27,6 +27,7 @@ from torch.testing._internal.common_device_type import (
     expectedFailureMeta,
     instantiate_device_type_tests,
     onlyAccelerator,
+    onlyCUDA,
     OpDTypes,
     ops,
     precisionOverride,
@@ -69,6 +70,7 @@ from torch.testing._internal.common_utils import (
     set_default_dtype,
     skipIfTorchDynamo,
     slowTest,
+    subtest,
     TEST_SCIPY,
     TEST_WITH_TORCHDYNAMO,
     TestCase,
@@ -1516,13 +1518,45 @@ class TestBinaryUfuncsDevice(TestCase):
 
     @onlyAccelerator
     @dtypes(torch.float, torch.bfloat16)
-    def test_division_by_scalar(self, device, dtype):
+    @dtypesIfCUDA(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("host", (False, subtest(True, decorators=[onlyCUDA])))
+    @parametrize("explicit_mode", (False, True))
+    @parametrize("edges", (False, subtest(True, decorators=[onlyCUDA])))
+    def test_division_by_scalar(
+        self,
+        device: str,
+        dtype: torch.dtype,
+        host: bool,
+        explicit_mode: bool,
+        edges: bool,
+    ) -> None:
         num = torch.rand(1024, device=device, dtype=dtype)
-        denom = torch.logspace(-4, 4, steps=20)
-        denom = [d.item() for d in denom]
-        res = [num / d for d in denom]
-        ref = [num * (1 / d) for d in denom]
+        denom = [d.item() for d in torch.logspace(-4, 4, steps=20)]
+        if edges:
+            denom = [1.0001234, 16777217, 0.0, -0.0, math.inf, -math.inf, math.nan]
+        divide = (
+            partial(torch.div, rounding_mode=None)
+            if explicit_mode
+            else operator.truediv
+        )
+        res = [
+            divide(
+                num,
+                torch.tensor(
+                    d, dtype=torch.int64 if isinstance(d, int) else torch.float64
+                )
+                if host
+                else d,
+            )
+            for d in denom
+        ]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ref = [num * np.divide(1.0, d).item() for d in denom]
         self.assertEqual(res, ref, atol=0, rtol=0)
+        self.assertEqual(
+            [torch.signbit(r.nan_to_num()) for r in res],
+            [torch.signbit(r.nan_to_num()) for r in ref],
+        )
 
     # Tests that trying to add, inplace, a device tensor to a CPU tensor
     #   throws the correct error message
