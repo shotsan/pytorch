@@ -11326,6 +11326,20 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             rtol=1.3e-6,
         )
 
+    @skip_if_halide  # halide computes symbolic float math in float32
+    def test_upsample_linear1d_float64_dynamic(self):
+        # https://github.com/pytorch/pytorch/issues/207887
+        if not self.is_dtype_supported(torch.float64):
+            raise unittest.SkipTest("requires float64")
+
+        def fn(x):
+            return F.interpolate(x, size=67, mode="linear", align_corners=False)
+
+        x = torch.zeros(1, 1, 101, dtype=torch.float64, device=self.device)
+        x[0, 0, 93] = -48
+        x[0, 0, 94] = 19
+        self.assertEqual(torch.compile(fn, dynamic=True)(x), fn(x))
+
     @skip_if_gpu_halide  # accuracy issue
     def test_reflection_pad2d(self):
         def fn(a, pad):

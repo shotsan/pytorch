@@ -31,11 +31,14 @@ from torch._prims_common import is_integer_dtype, type_to_dtype
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import (
     CeilDiv,
+    FloatTrueDiv,
     FloorDiv,
+    IntTrueDiv,
     Max,
     Min,
     Mod,
     ModularIndexing,
+    ToFloat,
     TruncToFloat,
     TruncToInt,
 )
@@ -318,6 +321,16 @@ def _materialize_trunc_to_float_expr(
         return node.func(*new_args)
 
     return rewrite_float_subexpr(expr)
+
+
+def _materialize_int_true_div_expr(expr: sympy.Expr, dtype: torch.dtype) -> sympy.Expr:
+    # Triton divides two ints in float32. A float64 result must not be rounded
+    # to float32 first, so divide in float64 like Python int / int does.
+    if dtype != torch.float64 or not expr.has(IntTrueDiv):
+        return expr
+    return expr.replace(
+        IntTrueDiv, lambda lhs, rhs: FloatTrueDiv(ToFloat(lhs), ToFloat(rhs))
+    )
 
 
 class OpDtypeSupport:
@@ -2714,6 +2727,7 @@ class TritonKernelOverrides(TritonOverrides):
     @classmethod
     def index_expr(cls, expr, dtype):
         expr = _materialize_trunc_to_float_expr(expr, dtype)
+        expr = _materialize_int_true_div_expr(expr, dtype)
         indexing = V.kernel.indexing(
             expr, block_ptr=False, tma_compatibility_checker=None
         )
