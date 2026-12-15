@@ -1,7 +1,10 @@
 import functools
 import inspect
 import os
+import re
+import struct
 from collections import OrderedDict
+from collections.abc import Mapping
 from functools import cached_property
 from typing import Any
 
@@ -21,6 +24,65 @@ def _max_tmem_columns(arch: int | str | None) -> int:
     # Mirrors CompiledKernel._init_handles; Triton 3.8 added sm_107's 576 columns:
     # https://github.com/triton-lang/triton/commit/ab592f012f37f2c2ffc9ceda6c5b49b3c37c9036
     return 576 if arch == 107 and get_triton_version() >= (3, 8) else 512
+
+
+def uses_static_amd_lds() -> bool:
+    # AMD LDS is allocated statically since Triton 3.10, so HIP launches request no
+    # dynamic shared memory: https://github.com/triton-lang/triton/pull/12715
+    # fbTriton 3.9 backports it.
+    min_static_lds_version = (3, 9) if has_fbtriton() else (3, 10)
+    return get_triton_version() >= min_static_lds_version
+
+
+_AMDHSA_STATIC_LDS = re.compile(r"\.amdhsa_group_segment_fixed_size\s+(\d+)")
+
+
+def _hsaco_static_lds(hsaco: bytes) -> int | None:
+    """`group_segment_fixed_size` of the kernel descriptor (`<kernel>.kd`) in an
+    ELF64 HIP code object, or None if it cannot be read."""
+    try:
+        if hsaco[:5] != b"\x7fELF\x02":
+            return None
+        (shoff,) = struct.unpack_from("<Q", hsaco, 0x28)
+        shentsize, shnum = struct.unpack_from("<HH", hsaco, 0x3A)
+        sections = [
+            struct.unpack_from("<IIQQQQIIQQ", hsaco, shoff + i * shentsize)
+            for i in range(shnum)
+        ]
+        for _, sh_type, _, _, offset, size, link, _, _, entsize in sections:
+            if sh_type != 2 or not entsize:  # SHT_SYMTAB
+                continue
+            strtab = sections[link][4]
+            for sym in range(offset, offset + size, entsize):
+                name, _, _, shndx, value, _ = struct.unpack_from("<IBBHQQ", hsaco, sym)
+                start = strtab + name
+                if hsaco[start : hsaco.index(b"\0", start)].endswith(b".kd"):
+                    addr, sec_offset = sections[shndx][3:5]
+                    return struct.unpack_from("<I", hsaco, sec_offset + value - addr)[0]
+    except (struct.error, IndexError, ValueError):
+        return None
+    return None
+
+
+def hip_kernel_uses_static_lds(asm: Mapping[str, Any], shared: int) -> bool:
+    # The version gate alone is not enough: a build can report a gated version
+    # without carrying #12715, and its kernels address all of `shared` as dynamic
+    # LDS. Request no dynamic LDS only when the kernel's own descriptor already
+    # reserves `shared` statically.
+    if shared == 0 or not uses_static_amd_lds():
+        return False
+    amdgcn = asm.get("amdgcn")
+    if isinstance(amdgcn, str):
+        match = _AMDHSA_STATIC_LDS.search(amdgcn)
+        static_lds = int(match.group(1)) if match else 0
+    else:
+        # No listing (e.g. TRITON_STORE_BINARY_ONLY=1): read the code object's
+        # descriptor, and keep the version gate's answer if that fails too.
+        hsaco = asm.get("hsaco")
+        static_lds = _hsaco_static_lds(hsaco) if isinstance(hsaco, bytes) else None
+        if static_lds is None:
+            return True
+    return static_lds >= shared
 
 
 @functools.lru_cache(None)
@@ -571,9 +633,6 @@ class StaticallyLaunchedCudaKernel(StaticallyLaunchedTritonKernel):
         if "hsaco" in kernel.asm:
             # pyrefly: ignore [missing-attribute]
             self.cubin_raw = kernel.asm["hsaco"]
-            # fbTriton 3.9 backports upstream Triton 3.10's static LDS.
-            min_static_lds_version = (3, 9) if has_fbtriton() else (3, 10)
-            self.uses_static_lds = get_triton_version() >= min_static_lds_version
 
         # pyrefly: ignore [missing-attribute]
         elif "cubin" in kernel.asm:
@@ -589,6 +648,13 @@ class StaticallyLaunchedCudaKernel(StaticallyLaunchedTritonKernel):
                 "Expected either 'hsaco' (ROCm) or 'cubin' (CUDA) in kernel.asm"
             )
         super().__init__(kernel)
+        # pyrefly: ignore [missing-attribute]
+        if "hsaco" in kernel.asm:
+            self.uses_static_lds = hip_kernel_uses_static_lds(
+                # pyrefly: ignore [missing-attribute]
+                kernel.asm,
+                self.shared,
+            )
 
     def load_kernel(self, device: int) -> None:
         # Match Triton's load-time check so _make_launchers can retry num_stages=1.
