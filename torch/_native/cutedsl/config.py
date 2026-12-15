@@ -1,5 +1,17 @@
 # Shared with declarations loaded before torch is built.
+# Kernel support is broader than override admission.
+import os
+
+
 POINTWISE_ARCH_MAJORS: tuple[int, ...] = (10,)
+_POINTWISE_PRODUCTION_CAPABILITIES = ((10, 7),)
+_POINTWISE_TEST_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
+POINTWISE_OVERRIDE_CAPABILITIES: tuple[tuple[int, int], ...] = (
+    _POINTWISE_TEST_CAPABILITIES
+    if os.getenv("TORCH_NATIVE_POINTWISE_TESTING") == "1"
+    else _POINTWISE_PRODUCTION_CAPABILITIES
+)
+POINTWISE_AOT_DTYPES = {"float32": ("at::kFloat", 4), "bfloat16": ("at::kBFloat16", 2)}
 POINTWISE_HOST_CACHE_LIMIT = 256
 POINTWISE_REFERENCE_LANES = 148 * 2048
 POINTWISE_DENSE_MIN = 8 * 1024 * 1024
@@ -96,6 +108,8 @@ def pointwise_presets(
             (8 * 1024**2, 4, 256),
         )
     if compute_bits == 32:
+        if name == "pow" and dtype == "bfloat16" and storage_bits == 16 and nin == 2:
+            return ((0, 1, 32), (POINTWISE_DENSE_MIN, 1, 128))
         if name == "sin" and storage_bits >= 32:
             return ((0, 1, 128),)
         if name == "sin" and dtype == "float16":
