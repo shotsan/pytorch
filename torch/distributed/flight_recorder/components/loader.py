@@ -10,7 +10,7 @@ import os
 import pickle
 import re
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -50,6 +50,9 @@ def read_dump(prefix: str, filename: str) -> dict[str, str | int | list[Any]]:
 
 
 exp = re.compile(r"([\w\-\_]*?)(\d+)$")
+# A torchelastic restart's dumps: restart<n>.<prefix><rank>, next to the first
+# attempt's <prefix><rank> (see DebugInfoWriter::getWriter).
+_restart_file = re.compile(r"restart(\d+)\.")
 
 
 def _determine_prefix(files: list[str]) -> str:
@@ -85,29 +88,116 @@ def _disable_gc() -> Iterator[None]:
             gc.enable()
 
 
-def read_dir(args: argparse.Namespace) -> tuple[dict[str, dict[str, Any]], str]:
+def _collect_candidates(
+    trace_dir: str, prefix: str | None
+) -> tuple[defaultdict[int, list[tuple[str, str]]], str | None]:
+    candidates: defaultdict[int, list[tuple[str, str]]] = defaultdict(list)
+    prefix_has_restart = prefix is not None and _restart_file.match(prefix) is not None
+    for root, _, files in os.walk(trace_dir):
+        if not files:
+            continue
+        if prefix is None:
+            prefix = _determine_prefix(files)
+            prefix_has_restart = _restart_file.match(prefix) is not None
+        for f in files:
+            m = _restart_file.match(f)
+            start = m.end() if m and not prefix_has_restart else 0
+            if (
+                not f.startswith(prefix, start)
+                or not f[start + len(prefix) :].isdigit()
+            ):
+                continue
+            candidates[int(m.group(1)) if m else 0].append(
+                (f[: start + len(prefix)], os.path.join(root, f))
+            )
+    return candidates, prefix
+
+
+def _load_attempt(
+    trace_dir: str, items: list[tuple[str, str]]
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    attempt_details: dict[str, dict[str, Any]] = {}
+    attempt_skipped: list[str] = []
+    basename_counts = Counter(os.path.basename(filename) for _, filename in items)
+    for dump_prefix, filename in items:
+        try:
+            base = os.path.basename(filename)
+            key = (
+                os.path.relpath(filename, trace_dir)
+                if basename_counts[base] > 1
+                else base
+            )
+            attempt_details[key] = read_dump(dump_prefix, filename)
+        except (EOFError, pickle.UnpicklingError) as exc:
+            logger.warning(
+                "Skipping unreadable dump %s: %s: %s",
+                filename,
+                type(exc).__name__,
+                exc,
+            )
+            attempt_skipped.append(filename)
+    return attempt_details, attempt_skipped
+
+
+def read_dir(
+    args: argparse.Namespace, skipped_dump_files: list[str] | None = None
+) -> tuple[dict[str, dict[str, Any]], str]:
+    """Loads every dump in args.trace_dir. A dump that cannot be read (empty,
+    truncated or corrupt) is skipped with a warning, and its path appended to
+    skipped_dump_files if given."""
     with _disable_gc():
-        prefix = args.prefix
-        details = {}
+        requested = getattr(args, "restart", None)
         t0 = time.time()
-        version = ""
-        filecount = 0
         if not os.path.isdir(args.trace_dir):
             raise AssertionError(f"folder {args.trace_dir} does not exist")
-        for root, _, files in os.walk(args.trace_dir):
-            if prefix is None:
-                prefix = _determine_prefix(files)
-            for f in files:
-                if (offset := f.find(prefix)) == -1:
-                    continue
-                details[f] = read_dump(f[:offset] + prefix, os.path.join(root, f))
-                filecount += 1
-                if not version:
-                    version = str(details[f]["version"])
-        tb = time.time()
-        if len(details) <= 0:
+        candidates, prefix = _collect_candidates(args.trace_dir, args.prefix)
+        if not candidates:
             raise AssertionError(
                 f"no files loaded from {args.trace_dir} with prefix {prefix}"
             )
-        logger.debug("loaded %s files in %ss", filecount, tb - t0)
+        if requested is not None and requested not in candidates:
+            raise AssertionError(
+                f"no dumps of restart {requested} in {args.trace_dir}; "
+                f"found restarts {sorted(candidates)}"
+            )
+
+        order = (
+            [(requested, candidates[requested])]
+            if requested is not None
+            else sorted(
+                candidates.items(), key=lambda kv: (len(kv[1]), kv[0]), reverse=True
+            )
+        )
+        details: dict[str, dict[str, Any]] = {}
+        selected_restart = -1
+        selected_skipped: list[str] = []
+        for restart_id, items in order:
+            if (len(items), restart_id) < (len(details), selected_restart):
+                break
+            attempt_details, attempt_skipped = _load_attempt(args.trace_dir, items)
+            if attempt_details and (len(attempt_details), restart_id) > (
+                len(details),
+                selected_restart,
+            ):
+                details = attempt_details
+                selected_restart = restart_id
+                selected_skipped = attempt_skipped
+
+        tb = time.time()
+        if not details:
+            raise AssertionError(
+                f"no files loaded from {args.trace_dir} with prefix {prefix}"
+            )
+        if requested is None and len(candidates) > 1:
+            logger.warning(
+                "%s holds dumps of torchelastic restarts %s (restart: "
+                "dumps); analyzing restart %s only (--restart picks another)",
+                args.trace_dir,
+                {r: len(v) for r, v in sorted(candidates.items())},
+                selected_restart,
+            )
+        version = str(next(iter(details.values()))["version"])
+        if skipped_dump_files is not None:
+            skipped_dump_files.extend(selected_skipped)
+        logger.debug("loaded %s files in %ss", len(details), tb - t0)
         return details, version
