@@ -1304,12 +1304,17 @@ def _foreach_lerp_scalarlist(
     end_tensors: list[torch.Tensor],
     scalars: list[torch.types.Number],
 ) -> list[torch.Tensor]:
-    return aten._foreach_add.List(
-        start_tensors,
-        aten._foreach_mul.ScalarList(
-            aten._foreach_sub.List(end_tensors, start_tensors), scalars
-        ),
-    )
+    # Reuse the Scalar decomposition, which matches eager's |weight| >= 0.5
+    # formula, once per distinct weight.
+    groups: dict[NumberType, list[int]] = {}
+    for i, weight in enumerate(scalars):
+        groups.setdefault(weight, []).append(i)
+    outputs: dict[int, torch.Tensor] = {}
+    for weight, indices in groups.items():
+        starts = [start_tensors[i] for i in indices]
+        ends = [end_tensors[i] for i in indices]
+        outputs.update(zip(indices, _foreach_lerp_scalar(starts, ends, weight)))
+    return [outputs[i] for i in range(len(start_tensors))]
 
 
 @functools.cache
