@@ -916,7 +916,7 @@ print('native-AOT: embedded kernels detected')
   for f in test/python_native/test_*.py; do
     native_aot_tests+=("${f#test/}")
   done
-  time python test/run_test.py --include "${native_aot_tests[@]%.py}" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+  time env TORCH_NATIVE_POINTWISE_TESTING=1 python test/run_test.py --include "${native_aot_tests[@]%.py}" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
 }
 
 # shellcheck disable=SC2086
