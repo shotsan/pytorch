@@ -3,6 +3,7 @@
 #include <c10/core/Event.h>
 #include <c10/util/Exception.h>
 #include <torch/csrc/distributed/c10d/FlightRecorder.hpp>
+#include <torch/csrc/distributed/c10d/hooks/FlightRecorderHook.hpp>
 
 #include <fmt/format.h>
 #include <chrono>
@@ -98,14 +99,29 @@ RegisterHandler frDumpFileHandler(
         return;
       }
 
+      // Preserve FlightRecorderHook's failure dump (which includes stack
+      // traces).
+      if (::c10d::flightRecorderHookDumped()) {
+        res.setStatus(200);
+        res.setContent(
+            fmt::format(
+                "Flight Recorder dump for rank {} was already written at the failure; kept",
+                rank),
+            "text/plain");
+        return;
+      }
+
       // Single-flight guard per backend: a polling health check must not spawn
       // one worker per request, all writing the same file. Different backends
       // have different recorders and must be allowed to dump concurrently.
       // The previous future's state is the signal - once wait_for(0) reports
       // ready the worker has exited, so reassigning cannot block on a join;
       // otherwise a dump is still running and we coalesce into it.
-      static std::mutex dumpFutureMutex;
-      static std::unordered_map<std::string, std::future<void>> dumpFutures;
+      // Intentionally leaked: detached health-check futures may outlive static
+      // teardown.
+      static auto& dumpFutureMutex = *new std::mutex();
+      static auto& dumpFutures =
+          *new std::unordered_map<std::string, std::future<void>>();
 
       {
         std::lock_guard<std::mutex> lock(dumpFutureMutex);
@@ -120,15 +136,16 @@ RegisterHandler frDumpFileHandler(
               "text/plain");
           return;
         }
-        // std::launch::async so the future's destructor joins the worker
-        // rather than leaking a detached thread.
+        // std::launch::async so health checks can poll wait_for(0); dumpFutures
+        // is leaked above so static teardown does not block on it.
         dumpFuture = std::async(std::launch::async, [rank, backend]() {
           ::c10d::dump_fr_trace_file(
               rank,
               /*includeCollectives=*/true,
               /*includeStackTraces=*/false,
               /*onlyActive=*/false,
-              backend);
+              backend,
+              /*skipIfHookDumped=*/true);
         });
       }
 

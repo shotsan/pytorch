@@ -56,8 +56,9 @@
 // is the single trigger for a dump-on-failure: backends do not dump themselves,
 // they only run their abort hooks.
 //
-// The first abort hook also broadcasts a dump signal through the root store so
-// peer ranks dump via a background watcher.
+// The first abort hook (or @record's onFatalError) also broadcasts a dump
+// signal through the root store so peer ranks dump via a background watcher.
+// With TORCH_FR_DUMP_ON_SIGTERM=1 (POSIX only), attach() also dumps on SIGTERM.
 
 #pragma once
 
@@ -105,6 +106,21 @@ class TORCH_API FlightRecorderHook
   // Re-enables dumping/signaling after recovery (e.g. nccl2 reconfigure).
   // Call without the GIL; may wait up to TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC.
   static void rearm(const Backend& backend);
+
+  // Wait (bounded) for in-flight dumps and disable stack traces during exit.
+  static void atInterpreterExit();
+
+  // Best-effort bounded refresh of the cluster-wide restart attempt before
+  // naming a dump file.
+  static void refreshRestartAttempt();
+
+  // Called by @record before exiting: dumps, signals peers, and waits for acks
+  // (bounded by TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC). Call without the GIL.
+  bool onFatalError(const std::string& reason, int64_t expected_ranks = 0);
+
+  // Effective torchelastic restart attempt (>= 0), synced across nodes via
+  // store.
+  static int64_t restartAttempt();
 
  private:
   // The backend serving one device type of the group. A group can mix
@@ -175,6 +191,7 @@ class TORCH_API FlightRecorderHook
   // Root (non-prefixed) store used for dump signaling.
   c10::intrusive_ptr<Store> global_store_;
   bool polls_dump_signal_{false};
+  bool sigterm_candidate_{false};
 
   // Sequencing and the op_id -> in-flight-op map. The mutex guards against
   // concurrent collectives from multiple threads (the hooks fire on the issuing
@@ -204,5 +221,8 @@ class TORCH_API FlightRecorderHook
   // getFutureResult() failed unexpectedly; warn only once.
   std::atomic<bool> warned_future_result_{false};
 };
+
+// Whether a hook failure dump already landed in the current arming.
+TORCH_API bool flightRecorderHookDumped();
 
 } // namespace c10d
