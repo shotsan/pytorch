@@ -39,6 +39,17 @@ inline constexpr uint32_t kGraphFillBlockSize = 128;
 // Graph fill kernel resolved via cudaGetFuncBySymbol in `device`'s primary
 // context.
 TORCH_CUDA_CPP_API cudaFunction_t get_graph_fill_kernel(c10::DeviceIndex device);
+
+// Intra-device D2D graph memcpy kernels resolved via cudaGetFuncBySymbol in
+// `device`'s primary context.
+struct TORCH_CUDA_CPP_API CUDAGraphMemcpyKernels {
+  cudaFunction_t small = nullptr;
+  cudaFunction_t aligned = nullptr;
+  cudaFunction_t misaligned = nullptr;
+};
+
+TORCH_CUDA_CPP_API CUDAGraphMemcpyKernels
+get_graph_memcpy_kernels(c10::DeviceIndex device);
 #endif // !defined(USE_ROCM)
 
 // Returns true if any CUDAGraph capture is currently active in this process.
