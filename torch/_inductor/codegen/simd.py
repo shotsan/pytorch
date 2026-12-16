@@ -6417,9 +6417,10 @@ class SIMDScheduling(BaseScheduling):
             per_subkernel_blocks=per_subkernel_blocks,
         )
 
-        for src_code, kernel, _ in kernel_code_list:
-            kernel_name = self.define_kernel(src_code, [combo_kernel_node], kernel)
-            self.codegen_comment(combo_kernel_node.snodes, kernel_name)
+        for src_code, kernel, node_group in kernel_code_list:
+            leaves = [n for subkernel in node_group for n in subkernel.get_nodes()]
+            kernel_name = self.define_kernel(src_code, leaves, kernel)
+            self.codegen_comment(leaves, kernel_name)
             log.debug("ComboKernels: generated kernel %s.", kernel_name)
             with V.graph.wrapper_code.kernel_profile_scope(
                 kernel_name, combo_kernel_node.snodes

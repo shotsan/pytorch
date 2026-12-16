@@ -5958,6 +5958,24 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
             self._reduction = super().is_reduction()
         return self._reduction
 
+    @staticmethod
+    def autotunes_with_synthetic_inputs() -> bool:
+        """Whether combo kernels autotune their sub-kernels at compile time, on
+        synthetic inputs."""
+        return (
+            config.combo_kernels_autotune > 0
+            and config.combo_kernel_per_subkernel_blocks
+            and config.combo_kernel_compile_time_autotune
+            and not config.deterministic_mode_enabled()
+        )
+
+    @staticmethod
+    def has_indirect_indexing(node: BaseSchedulerNode) -> bool:
+        return any(
+            isinstance(dep, MemoryDep) and dep.is_indirect()
+            for dep in node.read_writes.reads_and_writes()
+        )
+
     @classmethod
     def combinable_nodes(
         cls, nodes: list[BaseSchedulerNode]
@@ -6053,20 +6071,8 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
 
         # Synthetic benchmark inputs cannot preserve indirect-index constraints and may
         # produce out-of-bounds indices. Keep these nodes out of benchmarked combos.
-        if config.benchmark_combo_kernel or (
-            config.combo_kernels_autotune > 0
-            and config.combo_kernel_per_subkernel_blocks
-            and config.combo_kernel_compile_time_autotune
-            and not config.deterministic_mode_enabled()
-        ):
-            indirect_nodes = [
-                n
-                for n in filtered_nodes
-                if any(
-                    isinstance(dep, MemoryDep) and dep.is_indirect()
-                    for dep in n.read_writes.reads_and_writes()
-                )
-            ]
+        if config.benchmark_combo_kernel or cls.autotunes_with_synthetic_inputs():
+            indirect_nodes = [n for n in filtered_nodes if cls.has_indirect_indexing(n)]
             if indirect_nodes:
                 log.debug(
                     "ComboKernels: %d indirect-indexing nodes are filtered",
@@ -8359,6 +8365,11 @@ class Scheduler:
             # Fusion already placed the consumers of the other finalizes.
             if finalizes[0].get_name() in first_stage_of:
                 self._fuse_mix_order_finalize_consumers(finalizes, nodes)
+        finalize_names = OrderedSet(
+            f.get_name() for finalizes in finalized for f in finalizes
+        )
+        for finalizes in finalized:
+            self._group_mix_order_finalizes(finalizes, finalize_names, nodes)
         # Old positions, not min_order: fusion (with the fusion memory timeline) can
         # reorder the nodes.
         position = {
@@ -8965,6 +8976,98 @@ class Scheduler:
                     if not self.can_fuse(producer, consumer):
                         continue
                     self.fuse_two_nodes(producer, consumer, nodes)
+
+    def _group_mix_order_finalizes(
+        self,
+        finalizes: list[SchedulerNode],
+        finalize_names: OrderedSet[str],
+        nodes: OrderedSet[BaseSchedulerNode],
+    ) -> None:
+        """Group the finalizes of one mix-order node into combo kernels.
+
+        See config.triton.mix_order_reduction_finalize_combo_kernels for the
+        configs that apply. Each finalize with its fused consumers is one
+        container. Up to ``config.combo_kernel_max_num_nodes`` containers share a
+        combo kernel. A trailing single container stays its own kernel. If any
+        container depends on another, also through other fused nodes, or differs in
+        device, stream or memory pool, none are grouped. As in
+        ``ForeachKernelSchedulerNode.combinable_nodes``, containers with indirect
+        indexing stay out when combo kernels autotune on synthetic inputs.
+
+        Only scheduler nodes and plain fused nodes with no reductions other than
+        those in ``finalize_names`` are grouped: combo codegen emits every node it
+        gets, but codegen drops the second stages of mix-order reductions that keep
+        the ATen finalize.
+        """
+
+        def keep_separate(reason: str) -> None:
+            log.debug(
+                "the finalizes of %s stay separate kernels: %s",
+                finalizes[0].get_name(),
+                reason,
+            )
+
+        if not config.triton.mix_order_reduction_finalize_combo_kernels:
+            return
+        if not V.graph.has_feature(finalizes[0].get_device(), BackendFeature.FOREACH):
+            return keep_separate("the backend has no combo kernels")
+        containers: list[BaseSchedulerNode] = []
+        for finalize in finalizes:
+            container = self.name_to_fused_node[finalize.get_name()]
+            if (
+                container not in containers
+                and type(container) in (SchedulerNode, FusedSchedulerNode)
+                and not container.is_template()
+                and all(
+                    n.get_name() in finalize_names
+                    for n in container.get_nodes()
+                    if n.is_reduction()
+                )
+            ):
+                containers.append(container)
+        # Unlike combinable_nodes, this ignores benchmark_combo_kernel: its synthetic
+        # inputs are used only by speedup_by_combo_kernel, which these combo kernels
+        # skip.
+        if ForeachKernelSchedulerNode.autotunes_with_synthetic_inputs():
+            containers = [
+                c
+                for c in containers
+                if not ForeachKernelSchedulerNode.has_indirect_indexing(c)
+            ]
+        if len(containers) < 2:
+            return keep_separate(f"only {len(containers)} can share a combo kernel")
+        max_num_nodes = config.combo_kernel_max_num_nodes
+        if max_num_nodes < 2:
+            return keep_separate("combo_kernel_max_num_nodes is below 2")
+        names = [c.get_operation_names() for c in containers]
+        if any(
+            c.ancestors & other
+            for i, c in enumerate(containers)
+            for j, other in enumerate(names)
+            if i != j
+        ) or any(
+            self.will_fusion_create_cycle(a, b)
+            for a, b in itertools.combinations(containers, 2)
+        ):
+            return keep_separate("one depends on another")
+        if len(OrderedSet(self._combo_kernel_context_key(c) for c in containers)) != 1:
+            return keep_separate("they differ in device, stream or memory pool")
+        for start in range(0, len(containers), max_num_nodes):
+            group = containers[start : start + max_num_nodes]
+            if len(group) < 2:
+                continue
+            combo = ForeachKernelSchedulerNode(
+                self,
+                group,
+                use_custom_partition_algo=True,
+                enable_autotune=config.combo_kernels_autotune > 0,
+                per_subkernel_blocks=config.combo_kernel_per_subkernel_blocks,
+            )
+            self._register_combo_node(combo, group)
+            for container in group:
+                nodes.discard(container)
+            nodes.add(combo)
+            counters["inductor"]["mix_order_sched_finalize_combo"] += 1
 
     def _replace_node(
         self,
@@ -10418,6 +10521,29 @@ class Scheduler:
 
         return candidates
 
+    def _register_combo_node(
+        self,
+        combo_node: ForeachKernelSchedulerNode,
+        members: list[BaseSchedulerNode],
+    ) -> None:
+        """Map the names of the members to combo_node and give it their stream and
+        memory pool, which must be the same for all members."""
+        self.name_to_fused_node.update(
+            {n.get_name(): combo_node for n in combo_node.get_nodes()}
+        )
+        streams = OrderedSet(self.get_node_stream(n) for n in members)
+        if len(streams) != 1:
+            raise AssertionError(
+                f"Combo kernel combines multiple streams: {list(streams)}"
+            )
+        self.node_to_stream[combo_node] = next(iter(streams))
+        mempools = OrderedSet(self.node_to_mempool.get(n) for n in members)
+        if len(mempools) != 1:
+            raise AssertionError(
+                f"Combo kernel combines multiple CUDA MemPool contexts: {list(mempools)}"
+            )
+        self.node_to_mempool[combo_node] = next(iter(mempools))
+
     def create_combo_kernel_nodes(self, num_ck_nodes: int | None = None) -> None:
         """Create combo kernels using the configured memory-gating policy.
 
@@ -10446,24 +10572,7 @@ class Scheduler:
                 len(accepted),
                 num,
             )
-            self.name_to_fused_node.update(
-                {n.get_name(): combo_node for n in combo_node.get_nodes()}
-            )
-            accepted_streams = OrderedSet(self.get_node_stream(n) for n in accepted)
-            if len(accepted_streams) != 1:
-                raise AssertionError(
-                    f"Combo kernel combines multiple streams: {list(accepted_streams)}"
-                )
-            self.node_to_stream[combo_node] = next(iter(accepted_streams))
-            accepted_mempools = OrderedSet(
-                self.node_to_mempool.get(n) for n in accepted
-            )
-            if len(accepted_mempools) != 1:
-                raise AssertionError(
-                    "Combo kernel combines multiple CUDA MemPool contexts: "
-                    f"{list(accepted_mempools)}"
-                )
-            self.node_to_mempool[combo_node] = next(iter(accepted_mempools))
+            self._register_combo_node(combo_node, accepted)
 
         if not memory_check:
             fused_nodes = OrderedSet(self.nodes)
