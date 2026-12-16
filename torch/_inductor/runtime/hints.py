@@ -403,6 +403,10 @@ class InductorMeta(typing.TypedDict, total=False):
     # Triton kwargs from InductorChoices.extra_kernel_configs, read by the
     # runtime heuristics.
     extra_autotune_configs: list[dict[str, int]]
+
+    per_kernel_reduction_order: bool
+    reduction_order_strict: bool
+    has_welford: bool
     # Leave out the heuristics' device-specific extra autotuning configs. Set by
     # the combo kernel no-bench check, which fuses a sub-kernel only if its
     # heuristic returns at most 2 configs.

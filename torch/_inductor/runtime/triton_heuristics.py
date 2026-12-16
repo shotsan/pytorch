@@ -510,10 +510,15 @@ def check_autotune_cache(
             len(configs) > 1
             or inductor_meta.get("coordinate_descent_tuning")
             or dynamic_scale_rblock_eligible
+            or _strict_reduction_order(inductor_meta)
         )
         and os.environ.get("TRITON_INTERPRET", "0") != "1"
     ):
         configs_hash = hash_configs(configs)
+        if _strict_reduction_order(inductor_meta):
+            configs_hash = hashlib.sha256(
+                f"{configs_hash}:strict_reduction_order".encode()
+            ).hexdigest()
 
         from torch._inductor.compile_worker import watchdog
 
@@ -1682,6 +1687,8 @@ class CachingAutotuner(KernelInterface):
 
         if self.device_props.type == "xpu" and XPU_KERNEL_FORMAT == "zebin":
             options["generate_native_code"] = True
+        if _strict_reduction_order(self.inductor_meta):
+            options["enable_fp_fusion"] = False
 
         return options
 
@@ -5631,6 +5638,90 @@ def filter_reduction_configs_for_determinism(
     return configs
 
 
+
+def _strict_reduction_order(inductor_meta) -> bool:
+    """A reduction kernel a plugin made strict (``per_kernel_reduction_order``):
+    its reductions run in INNER_TREE order, and FMA contraction is off so that
+    the add order alone fixes the bits. Keyed on the tag alone, so a strict
+    kernel built under another heuristic type (e.g. FIXED, from a pinned config
+    table) still compiles without FMA contraction."""
+    return bool(inductor_meta.get("reduction_order_strict"))
+
+
+_REDUCTION_AUTOTUNE_HOOK: list[Callable[..., Any] | None] = []
+
+
+def _prepare_reduction_autotune_hook() -> Callable[..., Any] | None:
+    """The incremental-autotune plugin's reduction hook, or None where the
+    plugin is absent; looked up once per process."""
+    if not _REDUCTION_AUTOTUNE_HOOK:
+        try:
+            incremental = importlib.import_module(".fb.incremental", __package__)
+        except ModuleNotFoundError as e:
+            if e.name not in (f"{__package__}.fb", f"{__package__}.fb.incremental"):
+                raise
+            hook = None
+        else:
+            hook = getattr(incremental, "prepare_reduction_autotune", None)
+        _REDUCTION_AUTOTUNE_HOOK.append(hook)
+    return _REDUCTION_AUTOTUNE_HOOK[0]
+
+
+def _reduction_order_autotune(
+    size_hints, configs, triton_meta, inductor_meta, heuristic_type, filename
+):
+    """``cached_autotune`` with a plugin hook (``per_kernel_reduction_order``)
+    that may adjust candidate configs/meta and set the kernel module's
+    ``REDUCTION_ORDER`` before any config compiles."""
+    compiled = compiled_kernels_for_load.get()
+    name = inductor_meta.get("kernel_name")
+    if compiled is not None and (thunk := compiled.pop(name, None)) is not None:
+        kernel = thunk()
+        return lambda fn: kernel
+    if (
+        size_hints is not None
+        and heuristic_type
+        in (HeuristicType.REDUCTION, HeuristicType.PERSISTENT_REDUCTION)
+        and not triton_meta.get("native_matmul")
+    ):
+        configs = _enforce_reduction_config_block_minimums(
+            configs, size_hints, inductor_meta
+        )
+    configs = unique_configs(configs)
+    hook = _prepare_reduction_autotune_hook()
+
+    def decorator(fn):
+        cfgs, meta = configs, inductor_meta
+        if hook is not None and not inductor_meta.get("RSPLIT_SIZE"):
+            cfgs, meta = hook(
+                fn,
+                size_hints=size_hints,
+                configs=configs,
+                inductor_meta=inductor_meta,
+                triton_meta=triton_meta,
+                heuristic_type=heuristic_type,
+            )
+            if (
+                size_hints is not None
+                and heuristic_type
+                in (HeuristicType.REDUCTION, HeuristicType.PERSISTENT_REDUCTION)
+                and not triton_meta.get("native_matmul")
+            ):
+                cfgs = _enforce_reduction_config_block_minimums(
+                    cfgs, size_hints, meta
+                )
+            cfgs = unique_configs(cfgs)
+        return cached_autotune(
+            size_hints,
+            configs=cfgs,
+            triton_meta=triton_meta,
+            inductor_meta=meta,
+            heuristic_type=heuristic_type,
+            filename=filename,
+        )(fn)
+
+    return decorator
+
 def reduction(
     size_hints,
     reduction_hint=False,
@@ -5692,6 +5783,15 @@ def reduction(
     if return_configs:
         return configs
 
+    if inductor_meta.get("per_kernel_reduction_order"):
+        return _reduction_order_autotune(
+            size_hints,
+            configs,
+            triton_meta,
+            inductor_meta,
+            HeuristicType.REDUCTION,
+            filename,
+        )
     return cached_autotune(
         size_hints,
         configs=configs,
@@ -5818,6 +5918,15 @@ def persistent_reduction(
     if return_configs:
         return configs
 
+    if inductor_meta.get("per_kernel_reduction_order"):
+        return _reduction_order_autotune(
+            size_hints,
+            configs,
+            triton_meta,
+            inductor_meta,
+            HeuristicType.PERSISTENT_REDUCTION,
+            filename,
+        )
     return cached_autotune(
         size_hints,
         configs,
