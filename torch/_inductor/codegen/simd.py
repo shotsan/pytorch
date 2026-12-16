@@ -4028,6 +4028,13 @@ class SIMDScheduling(BaseScheduling):
                 if partial_layout is None:
                     raise AssertionError(f"expected an affine store of {bufname}")
                 partial_layouts[rename.get(bufname, bufname)] = partial_layout
+            elif not V.graph.sizevars.statically_known_equals(
+                sympy_product(subnode._sizes[1]), numel
+            ):
+                # See Note [Mix-order partials buffers] in scheduler.py.
+                raise AssertionError(
+                    f"expected a loop body of {subnode.get_name()} over all rows"
+                )
             converted = subnode.extract_pw_from_reduction()
             converted.swap_pw_red_dimension()
             if row_groups > 1:
